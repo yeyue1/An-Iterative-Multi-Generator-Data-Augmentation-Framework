@@ -16,6 +16,14 @@ SUPPORTED_VARIANTS = (
     "no_convergence",
 )
 SUPPORTED_STOP_RULES = ("joint", "either")
+SUPPORTED_WEIGHTING_STRATEGIES = (
+    "mopso",
+    "softmax",
+    "bandit_ucb",
+    "greedy",
+    "validation_only",
+)
+SUPPORTED_SPLIT_MODES = ("stratified", "group_disjoint", "chronological")
 
 
 @dataclass
@@ -36,6 +44,10 @@ class DataConfig:
     temperature_column: str = "temperature"
     module_column: str = "module_id"
     condition_column: str = "condition_id"
+    session_column: str = "session_id"
+    date_column: str = "date"
+    split_mode: str = "stratified"
+    group_column: str | None = None
 
 
 @dataclass
@@ -55,7 +67,7 @@ class GeneratorConfig:
     names: tuple[str, ...] = SUPPORTED_GENERATORS
     latent_dim: int = 32
     hidden_dims: tuple[int, ...] = (256, 512, 256)
-    # Manuscript Table 4: generators are trained for 80 epochs.
+    # Supplementary Material Table S1: generators are trained for 80 epochs.
     epochs: int = 80
     # The smoke-test switches in the run scripts lower both values.
     quick_epochs: int = 80
@@ -82,7 +94,13 @@ class FrameworkConfig:
     contribution_smoothing: float = 1.0
     # Gate 1 thresholds.
     mmd_threshold: float = 0.10
-    wasserstein_threshold: float = 0.05
+    # Wasserstein tolerance is looser than the MMD tolerance because the
+    # 1-Wasserstein distance in the normalised wavelet+statistic space grows
+    # with the feature dimension faster than the kernel MMD; 0.15 is the value
+    # reported in the manuscript (tau_WD) and admits the accepted classes whose
+    # realised WD lies in 0.08-0.14 while still rejecting the early-round GAN
+    # candidates that sit near 0.2.
+    wasserstein_threshold: float = 0.15
     # Gate 2: epsilon_g, rho_g, and epsilon_tol in Eq. (gate2accept).
     min_f1_gain: float = 0.005
     gate_utility_weight: float = 0.7
@@ -101,6 +119,10 @@ class FrameworkConfig:
     base_quota: int = 32
     min_quota: int = 4
     max_quota: int = 256
+    # Generator-weighting strategy.
+    weighting_strategy: str = "mopso"
+    softmax_temperature: float = 0.05
+    bandit_exploration: float = 0.5
     # Ablation switches.
     use_feedback_allocation: bool = True
     use_difficulty_allocation: bool = True
@@ -111,10 +133,12 @@ class FrameworkConfig:
 @dataclass
 class MopsoConfig:
     swarm_size: int = 50
+    archive_size: int = 50
     iterations: int = 80
     inertia: float = 0.7
     cognitive: float = 1.5
     social: float = 1.5
+    weight_lower_bound: float = 1e-8
     # Entropy objective f_3 in Eq. (mopso_entropy); disabled for the
     # sensitivity row "MOPSO without entropy objective".
     use_entropy_objective: bool = True
@@ -189,3 +213,14 @@ class ExperimentConfig:
             raise ValueError("f1_saturation_window must be at least 1")
         if self.framework.max_iterations < 0:
             raise ValueError("max_iterations must be non-negative")
+        if self.framework.weighting_strategy not in SUPPORTED_WEIGHTING_STRATEGIES:
+            raise ValueError(
+                "weighting_strategy must be one of: "
+                f"{', '.join(SUPPORTED_WEIGHTING_STRATEGIES)}"
+            )
+        if self.data.split_mode not in SUPPORTED_SPLIT_MODES:
+            raise ValueError(
+                f"split_mode must be one of: {', '.join(SUPPORTED_SPLIT_MODES)}"
+            )
+        if self.mopso.archive_size < 1:
+            raise ValueError("mopso.archive_size must be at least 1")

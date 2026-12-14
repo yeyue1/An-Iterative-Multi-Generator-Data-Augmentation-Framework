@@ -31,6 +31,7 @@ class ExperimentOutcome:
     accepted_samples: int = 0
     iterations: int = 0
     elapsed_sec: float = 0.0
+    classifier_evals: int = 1
     y_true: np.ndarray | None = field(default=None, repr=False)
     y_pred: np.ndarray | None = field(default=None, repr=False)
     y_prob: np.ndarray | None = field(default=None, repr=False)
@@ -459,6 +460,7 @@ def run_uncertainty_guided(
         accepted_samples=accepted,
         iterations=used,
         elapsed_sec=time.perf_counter() - start,
+        classifier_evals=used + 1,
         y_true=y_true,
         y_pred=y_pred,
         y_prob=y_prob,
@@ -489,6 +491,251 @@ def run_curriculum(
         accepted_samples=accepted,
         iterations=used,
         elapsed_sec=time.perf_counter() - start,
+        classifier_evals=used + 1,
+        y_true=y_true,
+        y_pred=y_pred,
+        y_prob=y_prob,
+    )
+
+
+def _weighted_generator_split(
+    quota: int, names: list[str], weights: np.ndarray
+) -> dict[str, int]:
+    if not names or quota <= 0:
+        return {name: 0 for name in names}
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+    w = w / max(w.sum(), 1e-12)
+    raw = w * quota
+    counts = np.floor(raw).astype(int)
+    rem = int(quota - counts.sum())
+    if rem > 0:
+        order = np.argsort(-(raw - counts))
+        counts[order[:rem]] += 1
+    return {name: int(counts[i]) for i, name in enumerate(names)}
+
+
+def _sample_weighted_from_generators(
+    generators,
+    class_quotas: dict[int, int],
+    gen_weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    names = [g.name for g in generators]
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    for class_id, quota in class_quotas.items():
+        if quota <= 0:
+            continue
+        split = _weighted_generator_split(quota, names, gen_weights)
+        for generator in generators:
+            n = split.get(generator.name, 0)
+            if n <= 0:
+                continue
+            xs.append(generator.sample(class_id, n))
+            ys.append(np.full(n, class_id, dtype=np.int64))
+    if not xs:
+        dim = generators[0].feature_dim if generators else 0
+        return np.empty((0, dim), dtype=np.float32), np.empty(0, dtype=np.int64), 0
+    x_new = np.vstack(xs).astype(np.float32)
+    y_new = np.concatenate(ys)
+    return x_new, y_new, len(y_new)
+
+
+def _eval_validation_f1(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    split: DatasetSplit,
+    config: ExperimentConfig,
+    device: torch.device,
+    seed: int,
+) -> float:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    n_classes = _n_classes(split)
+    model = train_classifier(
+        x_train,
+        y_train,
+        split.x_val,
+        split.y_val,
+        split.x_train.shape[1],
+        n_classes,
+        config.classifier,
+        device,
+        epochs=config.classifier.feedback_epochs,
+        architecture=config.classifier.architecture,
+    )
+    prob = predict_proba(model, split.x_val, device)
+    pred = prob.argmax(axis=1)
+    return float(classification_metrics(split.y_val, pred, prob, n_classes)["f1_macro"])
+
+
+def run_random_search_ensemble(
+    config: ExperimentConfig,
+    split: DatasetSplit,
+    seed: int,
+    device: torch.device,
+    budget: int | None = None,
+    eval_budget: int = 120,
+) -> ExperimentOutcome:
+    """Compute-matched random-search augmentation baseline.
+
+    Fits the same six-generator pool on D_train, then samples ``eval_budget``
+    random (generator-weight, class-quota) configurations at the fixed accepted
+    sample ``budget``, evaluates each via a feedback-epoch classifier on D_val,
+    and trains the final classifier on the highest validation-F1 augmented set.
+    """
+    _seed_everything(seed)
+    rng = np.random.default_rng(seed)
+    start = time.perf_counter()
+    n_classes = _n_classes(split)
+    budget = budget or max(200, len(split.x_train))
+    generators = _fit_generators(split, config, device, split.x_train, split.y_train)
+    n_gens = len(generators)
+    trials = max(1, int(eval_budget) - 1)
+
+    best_val_f1 = -1.0
+    best_x_aug = split.x_train
+    best_y_aug = split.y_train
+    best_accepted = 0
+
+    for trial in range(trials):
+        gen_w = rng.dirichlet(np.ones(n_gens))
+        class_w = rng.dirichlet(np.ones(n_classes))
+        raw_q = class_w * budget
+        q_int = np.floor(raw_q).astype(int)
+        rem = int(budget - q_int.sum())
+        if rem > 0:
+            q_int[np.argsort(-(raw_q - q_int))[:rem]] += 1
+        quotas = {k: int(q_int[k]) for k in range(n_classes) if q_int[k] > 0}
+        x_new, y_new, accepted = _sample_weighted_from_generators(
+            generators, quotas, gen_w
+        )
+        x_cand = np.vstack([split.x_train, x_new]) if accepted else split.x_train
+        y_cand = np.concatenate([split.y_train, y_new]) if accepted else split.y_train
+        val_f1 = _eval_validation_f1(
+            x_cand, y_cand, split, config, device, seed=seed + trial + 1
+        )
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_x_aug = x_cand
+            best_y_aug = y_cand
+            best_accepted = accepted
+
+    metrics, per_class, y_true, y_pred, y_prob = _train_eval(
+        best_x_aug, best_y_aug, split, config, device
+    )
+    return ExperimentOutcome(
+        method="random_search_ensemble",
+        scenario=config.scenario,
+        final_metrics=metrics,
+        per_class_f1=per_class,
+        accepted_samples=best_accepted,
+        iterations=trials,
+        elapsed_sec=time.perf_counter() - start,
+        classifier_evals=trials + 1,
+        y_true=y_true,
+        y_pred=y_pred,
+        y_prob=y_prob,
+    )
+
+
+def run_val_selected_ensemble(
+    config: ExperimentConfig,
+    split: DatasetSplit,
+    seed: int,
+    device: torch.device,
+    budget: int | None = None,
+    eval_budget: int = 120,
+) -> ExperimentOutcome:
+    """Compute-matched validation-selected ensemble baseline.
+
+    Uses the first ``len(generators)`` evaluations to score each single
+    generator on D_val, then spends the remaining evaluation budget searching
+    local softmax/Dirichlet refinements around validation-weighted mixtures and
+    deficit-tilted class quotas at the identical accepted-sample ``budget``.
+    """
+    _seed_everything(seed)
+    rng = np.random.default_rng(seed)
+    start = time.perf_counter()
+    n_classes = _n_classes(split)
+    budget = budget or max(200, len(split.x_train))
+    generators = _fit_generators(split, config, device, split.x_train, split.y_train)
+    n_gens = len(generators)
+    trials = max(n_gens, int(eval_budget) - 1)
+    base_quotas = _deficit_quotas(split.y_train, n_classes, budget)
+
+    best_val_f1 = -1.0
+    best_x_aug = split.x_train
+    best_y_aug = split.y_train
+    best_accepted = 0
+    gen_val_scores = np.zeros(n_gens, dtype=np.float64)
+    used_evals = 0
+
+    # Stage 1: evaluate each individual generator on D_val.
+    for g_idx in range(n_gens):
+        one_hot = np.zeros(n_gens, dtype=np.float64)
+        one_hot[g_idx] = 1.0
+        x_new, y_new, accepted = _sample_weighted_from_generators(
+            generators, base_quotas, one_hot
+        )
+        x_cand = np.vstack([split.x_train, x_new]) if accepted else split.x_train
+        y_cand = np.concatenate([split.y_train, y_new]) if accepted else split.y_train
+        val_f1 = _eval_validation_f1(
+            x_cand, y_cand, split, config, device, seed=seed + used_evals + 1
+        )
+        used_evals += 1
+        gen_val_scores[g_idx] = val_f1
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_x_aug, best_y_aug, best_accepted = x_cand, y_cand, accepted
+
+    # Stage 2: allocate remaining evaluations to validation-guided ensemble draws.
+    shifted = (gen_val_scores - gen_val_scores.max()) / 2.0
+    prior_w = np.exp(shifted)
+    prior_w = prior_w / max(prior_w.sum(), 1e-12)
+    counts = np.bincount(split.y_train, minlength=n_classes).astype(np.float64)
+    deficits = np.maximum(counts.max() - counts, 1.0)
+    deficit_probs = deficits / deficits.sum()
+
+    while used_evals < trials:
+        conc = float(rng.choice([2.0, 5.0, 12.0]))
+        gen_w = rng.dirichlet(np.maximum(prior_w * conc, 0.2))
+        blend = float(rng.uniform(0.3, 1.0))
+        class_probs = blend * deficit_probs + (1.0 - blend) * rng.dirichlet(
+            np.ones(n_classes)
+        )
+        class_probs = class_probs / class_probs.sum()
+        raw_q = class_probs * budget
+        q_int = np.floor(raw_q).astype(int)
+        rem = int(budget - q_int.sum())
+        if rem > 0:
+            q_int[np.argsort(-(raw_q - q_int))[:rem]] += 1
+        quotas = {k: int(q_int[k]) for k in range(n_classes) if q_int[k] > 0}
+
+        x_new, y_new, accepted = _sample_weighted_from_generators(
+            generators, quotas, gen_w
+        )
+        x_cand = np.vstack([split.x_train, x_new]) if accepted else split.x_train
+        y_cand = np.concatenate([split.y_train, y_new]) if accepted else split.y_train
+        val_f1 = _eval_validation_f1(
+            x_cand, y_cand, split, config, device, seed=seed + used_evals + 1
+        )
+        used_evals += 1
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_x_aug, best_y_aug, best_accepted = x_cand, y_cand, accepted
+
+    metrics, per_class, y_true, y_pred, y_prob = _train_eval(
+        best_x_aug, best_y_aug, split, config, device
+    )
+    return ExperimentOutcome(
+        method="val_selected_ensemble",
+        scenario=config.scenario,
+        final_metrics=metrics,
+        per_class_f1=per_class,
+        accepted_samples=best_accepted,
+        iterations=used_evals,
+        elapsed_sec=time.perf_counter() - start,
+        classifier_evals=used_evals + 1,
         y_true=y_true,
         y_pred=y_pred,
         y_prob=y_prob,
@@ -505,6 +752,8 @@ BASELINE_METHODS = (
     "gan_smote",
     "uncertainty_guided",
     "curriculum",
+    "random_search_ensemble",
+    "val_selected_ensemble",
 )
 
 
@@ -515,6 +764,7 @@ def run_baseline(
     seed: int,
     device: torch.device,
     budget: int | None = None,
+    eval_budget: int = 120,
 ) -> ExperimentOutcome:
     if method == "no_augmentation":
         return run_no_augmentation(config, split, seed, device)
@@ -533,4 +783,12 @@ def run_baseline(
         return run_uncertainty_guided(config, split, seed, device, budget_per_round=budget)
     if method == "curriculum":
         return run_curriculum(config, split, seed, device, budget_per_round=budget)
+    if method == "random_search_ensemble":
+        return run_random_search_ensemble(
+            config, split, seed, device, budget=budget, eval_budget=eval_budget
+        )
+    if method == "val_selected_ensemble":
+        return run_val_selected_ensemble(
+            config, split, seed, device, budget=budget, eval_budget=eval_budget
+        )
     raise ValueError(f"Unknown baseline method: {method}")

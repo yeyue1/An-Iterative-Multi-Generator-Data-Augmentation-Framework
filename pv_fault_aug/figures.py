@@ -24,6 +24,11 @@ SCENARIO_COLORS = {
 
 
 def _save(fig: plt.Figure, path: Path) -> None:
+    for ax in fig.axes:
+        if getattr(ax, "spines", None) and ax.get_ylabel() != "Row-normalised (%)":
+            for side in ("top", "right"):
+                if side in ax.spines:
+                    ax.spines[side].set_visible(False)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=300, bbox_inches="tight")
     plt.close(fig)

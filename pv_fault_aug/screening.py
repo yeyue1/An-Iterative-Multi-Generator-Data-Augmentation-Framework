@@ -29,6 +29,13 @@ class ScreeningResult:
     # Macro F1 of the R_eval matched baseline models trained on the current
     # augmented set.  They are reused for the paired round-level gain.
     base_macro_f1: list[float] = field(default_factory=list)
+    gate1_rejected_x: np.ndarray | None = None
+    gate1_rejected_y: np.ndarray | None = None
+    gate1_rejected_source: np.ndarray | None = None
+    gate2_rejected_x: np.ndarray | None = None
+    gate2_rejected_y: np.ndarray | None = None
+    gate2_rejected_source: np.ndarray | None = None
+    n_classifier_evals: int = 0
 
 
 def rbf_mmd(x: np.ndarray, y: np.ndarray, gamma: float | None = None) -> float:
@@ -88,7 +95,7 @@ def distributional_gate(
     candidates: CandidateBatch,
     n_classes: int,
     config: FrameworkConfig,
-) -> tuple[CandidateBatch, dict[int, float], dict[int, float]]:
+) -> tuple[CandidateBatch, CandidateBatch, dict[int, float], dict[int, float]]:
     """Gate 1: class-wise MMD and Wasserstein tests, Eqs. (mmd) and (wd)."""
     keep = np.zeros(len(candidates.y), dtype=bool)
     mmd_by_class: dict[int, float] = {}
@@ -104,8 +111,12 @@ def distributional_gate(
         wd_by_class[class_id] = wd
         if mmd <= config.mmd_threshold and wd <= config.wasserstein_threshold:
             keep[cand_mask] = True
+    rejected = CandidateBatch(
+        candidates.x[~keep], candidates.y[~keep], candidates.source[~keep]
+    )
     return (
         CandidateBatch(candidates.x[keep], candidates.y[keep], candidates.source[keep]),
+        rejected,
         mmd_by_class,
         wd_by_class,
     )
@@ -166,7 +177,7 @@ def class_bound_performance_gate(
     framework_config: FrameworkConfig,
     device: torch.device,
     seed_base: int,
-) -> tuple[CandidateBatch, float, list[float]]:
+) -> tuple[CandidateBatch, CandidateBatch, float, list[float], int]:
     """Gate 2: class-bound marginal gain, Eq. (gate2utility).
 
     Both the baseline and the temporary classifier are retrained for each of
@@ -175,9 +186,15 @@ def class_bound_performance_gate(
     baseline model and several temporary models.
     """
     if len(candidates.y) == 0:
-        return candidates, 0.0, []
+        empty = CandidateBatch(
+            np.empty((0, input_dim), dtype=np.float32),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=object),
+        )
+        return candidates, empty, 0.0, [], 0
 
     n_eval = framework_config.gate_eval_runs
+    n_classifier_evals = 0
     base_per_class: list[np.ndarray] = []
     base_macro: list[float] = []
     for eval_idx in range(n_eval):
@@ -192,6 +209,7 @@ def class_bound_performance_gate(
             device,
             seed_base + eval_idx,
         )
+        n_classifier_evals += 1
         base_per_class.append(per_class)
         base_macro.append(macro)
 
@@ -225,6 +243,7 @@ def class_bound_performance_gate(
                 device,
                 seed_base + eval_idx,
             )
+            n_classifier_evals += 1
             class_gains.append(
                 float(tmp_per_class[class_id] - base_per_class[eval_idx][class_id])
             )
@@ -250,10 +269,13 @@ def class_bound_performance_gate(
     accepted = CandidateBatch(
         candidates.x[keep], candidates.y[keep], candidates.source[keep]
     )
+    rejected = CandidateBatch(
+        candidates.x[~keep], candidates.y[~keep], candidates.source[~keep]
+    )
     mean_accepted_macro_gain = (
         float(np.mean(accepted_macro_gains)) if accepted_macro_gains else 0.0
     )
-    return accepted, mean_accepted_macro_gain, base_macro
+    return accepted, rejected, mean_accepted_macro_gain, base_macro, n_classifier_evals
 
 
 def evaluate_round_f1_gain(
@@ -358,21 +380,23 @@ def dual_gate_screen(
             base_macro_f1=[],
         )
 
-    filtered, mmd_by_class, wd_by_class = distributional_gate(
+    filtered, gate1_rejected, mmd_by_class, wd_by_class = distributional_gate(
         x_real, y_real, candidates, n_classes, framework_config
     )
-    accepted, f1_gain, base_macro_f1 = class_bound_performance_gate(
-        x_aug,
-        y_aug,
-        x_val,
-        y_val,
-        filtered,
-        input_dim,
-        n_classes,
-        classifier_config,
-        framework_config,
-        device,
-        seed_base,
+    accepted, gate2_rejected, f1_gain, base_macro_f1, n_evals = (
+        class_bound_performance_gate(
+            x_aug,
+            y_aug,
+            x_val,
+            y_val,
+            filtered,
+            input_dim,
+            n_classes,
+            classifier_config,
+            framework_config,
+            device,
+            seed_base,
+        )
     )
 
     counts = {
@@ -388,4 +412,11 @@ def dual_gate_screen(
         f1_gain=f1_gain,
         accepted_counts_by_source=counts,
         base_macro_f1=base_macro_f1,
+        gate1_rejected_x=gate1_rejected.x,
+        gate1_rejected_y=gate1_rejected.y,
+        gate1_rejected_source=gate1_rejected.source,
+        gate2_rejected_x=gate2_rejected.x,
+        gate2_rejected_y=gate2_rejected.y,
+        gate2_rejected_source=gate2_rejected.source,
+        n_classifier_evals=n_evals,
     )

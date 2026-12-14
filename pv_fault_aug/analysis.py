@@ -324,3 +324,338 @@ def predict_with_model(config: ExperimentConfig, model, x: np.ndarray, device: t
     from .models.classifier import predict_proba
 
     return predict_proba(model, x, device)
+
+
+# --------------------------------------------------------------------------- #
+# Expanded physical realism, distributional metrics, memorization & failures
+# (Reviewer 1 Round-2 Comment 6)
+# --------------------------------------------------------------------------- #
+def energy_distance(x: np.ndarray, y: np.ndarray) -> float:
+    """Multivariate energy distance between empirical samples x and y."""
+    from sklearn.metrics import pairwise_distances
+
+    if len(x) == 0 or len(y) == 0:
+        return float("nan")
+    d_xy = pairwise_distances(x, y, metric="euclidean").mean()
+    d_xx = pairwise_distances(x, x, metric="euclidean").mean()
+    d_yy = pairwise_distances(y, y, metric="euclidean").mean()
+    return float(max(0.0, 2.0 * d_xy - d_xx - d_yy))
+
+
+def mean_ks_statistic(x: np.ndarray, y: np.ndarray) -> float:
+    """Mean two-sample 1D Kolmogorov-Smirnov statistic across curve points."""
+    if len(x) == 0 or len(y) == 0:
+        return float("nan")
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    ks_vals: list[float] = []
+    for col in range(x.shape[1]):
+        xv = np.sort(x[:, col])
+        yv = np.sort(y[:, col])
+        grid = np.concatenate([xv, yv])
+        cdf_x = np.searchsorted(xv, grid, side="right") / len(xv)
+        cdf_y = np.searchsorted(yv, grid, side="right") / len(yv)
+        ks_vals.append(float(np.max(np.abs(cdf_x - cdf_y))))
+    return float(np.mean(ks_vals))
+
+
+def coverage_and_density(
+    real: np.ndarray,
+    generated: np.ndarray,
+    k: int = 5,
+) -> dict[str, float]:
+    """Improved density and coverage metrics (Naeem et al., 2020)."""
+    from sklearn.metrics import pairwise_distances
+
+    if len(real) < 2 or len(generated) == 0:
+        return {"coverage": float("nan"), "density": float("nan")}
+    k_eff = min(k, len(real) - 1)
+    d_rr = pairwise_distances(real, real, metric="euclidean")
+    np.fill_diagonal(d_rr, np.inf)
+    radii = np.partition(d_rr, k_eff - 1, axis=1)[:, k_eff - 1]
+    d_rg = pairwise_distances(real, generated, metric="euclidean")
+    within = d_rg <= radii[:, None]
+    coverage = float(np.mean(np.any(within, axis=1)))
+    density = float(np.mean(np.sum(within, axis=0) / k_eff))
+    return {"coverage": coverage, "density": density}
+
+
+def curve_shape_characteristics(
+    curves: np.ndarray,
+    voltage_max: float | None = None,
+    current_max: float | None = None,
+    mono_tol: float = 0.005,
+) -> dict[str, float]:
+    """Compute physical I-V curve characteristics for any fault class.
+
+    Includes standard operating parameters (Voc, Isc, Pmp, FF), identity
+    consistency |Voc*Isc*FF - Pmp|/Pmp, monotonicity violation rate
+    (dI/dV > mono_tol), shunt-region slope near short circuit, series-region
+    slope near open circuit, and local knee/step inflection count (relevant for
+    partial shading).
+    """
+    curves = np.asarray(curves, dtype=np.float64)
+    if len(curves) == 0:
+        return {}
+    params = physical_parameters(curves, voltage_max, current_max)
+    diffs = np.diff(curves, axis=1)
+    mono_violation_rate = float(np.mean(diffs > mono_tol))
+    max_positive_jump = float(np.mean(np.max(np.maximum(diffs, 0.0), axis=1)))
+
+    # Shunt slope (first 15% of voltage grid) and series slope (last 15% before Voc).
+    n_pts = curves.shape[1]
+    dv = (voltage_max or 1.0) / max(n_pts - 1, 1)
+    shunt_end = max(2, int(round(0.15 * n_pts)))
+    shunt_slope = float(
+        np.mean((curves[:, shunt_end - 1] - curves[:, 0]) / ((shunt_end - 1) * dv))
+    )
+    series_start = min(n_pts - 2, int(round(0.80 * n_pts)))
+    series_slope = float(
+        np.mean((curves[:, -1] - curves[:, series_start]) / ((n_pts - 1 - series_start) * dv))
+    )
+
+    # Number of prominent negative-slope local peaks (inflections/steps, e.g. PS).
+    neg_slope = -diffs
+    step_counts = []
+    for row in neg_slope:
+        thresh = max(0.03, float(np.mean(row) + 1.5 * np.std(row)))
+        peaks = 0
+        for idx in range(1, len(row) - 1):
+            if row[idx] > thresh and row[idx] >= row[idx - 1] and row[idx] >= row[idx + 1]:
+                peaks += 1
+        step_counts.append(peaks)
+
+    pmax = np.maximum(params["pmax"], 1e-9)
+    identity_err = np.abs(
+        params["voc"] * params["isc"] * params["fill_factor"] - params["pmax"]
+    ) / pmax
+
+    return {
+        "voc_mean": float(np.nanmean(params["voc"])),
+        "voc_std": float(np.nanstd(params["voc"], ddof=1)) if len(curves) > 1 else 0.0,
+        "isc_mean": float(np.nanmean(params["isc"])),
+        "isc_std": float(np.nanstd(params["isc"], ddof=1)) if len(curves) > 1 else 0.0,
+        "pmax_mean": float(np.nanmean(params["pmax"])),
+        "pmax_std": float(np.nanstd(params["pmax"], ddof=1)) if len(curves) > 1 else 0.0,
+        "ff_mean": float(np.nanmean(params["fill_factor"])),
+        "ff_std": float(np.nanstd(params["fill_factor"], ddof=1)) if len(curves) > 1 else 0.0,
+        "identity_rel_err_pct": float(np.mean(identity_err) * 100.0),
+        "mono_violation_rate_pct": mono_violation_rate * 100.0,
+        "max_positive_jump": max_positive_jump,
+        "shunt_slope": shunt_slope,
+        "series_slope": series_slope,
+        "inflection_count_mean": float(np.mean(step_counts)),
+    }
+
+
+def single_diode_physics_residual(curves: np.ndarray) -> np.ndarray:
+    """Per-curve RMSE residual against a smooth physical single-diode envelope.
+
+    Fits I_hat(v) = clip(I_sc - a * (exp(b * v) - 1) - g_sh * v, 0, I_sc) over
+    a coarse grid of exponent rates b with closed-form nonnegative least squares
+    for (a, g_sh), providing a deterministic physics-consistency check for both
+    real and generated curves without requiring external optimizers.
+    """
+    curves = np.asarray(curves, dtype=np.float64)
+    n_pts = curves.shape[1]
+    v = np.linspace(0.0, 1.0, n_pts)
+    b_grid = np.linspace(3.0, 18.0, 16)
+    basis_list = []
+    for b in b_grid:
+        exp_term = (np.exp(b * v) - 1.0) / (np.exp(b) - 1.0)
+        basis_list.append(np.column_stack([exp_term, v]))
+
+    residuals = np.zeros(len(curves), dtype=np.float64)
+    for idx, curve in enumerate(curves):
+        i_sc = max(float(curve[0]), 1e-6)
+        target = np.maximum(i_sc - curve, 0.0)
+        best_rmse = float("inf")
+        for design in basis_list:
+            coeffs, *_ = np.linalg.lstsq(design, target, rcond=None)
+            coeffs = np.maximum(coeffs, 0.0)
+            pred = np.clip(i_sc - design @ coeffs, 0.0, max(i_sc, 1.0))
+            rmse = float(np.sqrt(np.mean((curve - pred) ** 2)))
+            if rmse < best_rmse:
+                best_rmse = rmse
+        residuals[idx] = best_rmse
+    return residuals
+
+
+def memorization_test(
+    x_train: np.ndarray,
+    x_test: np.ndarray,
+    x_generated: np.ndarray,
+) -> dict[str, float]:
+    """Nearest-neighbor memorization check (Distance to Closest Record, DCR).
+
+    Compares the nearest-neighbor Euclidean distance from generated samples to
+    D_train against the reference distance from unseen real test samples to
+    D_train. A ratio d_gen_train / d_test_train close to or above 1 indicates
+    generalization rather than verbatim memorization of training curves.
+    """
+    from sklearn.metrics import pairwise_distances
+
+    if len(x_train) == 0 or len(x_test) == 0 or len(x_generated) == 0:
+        return {
+            "dcr_gen_median": float("nan"),
+            "dcr_gen_p05": float("nan"),
+            "dcr_test_median": float("nan"),
+            "dcr_test_p05": float("nan"),
+            "nn_distance_ratio": float("nan"),
+            "near_duplicate_rate_pct": float("nan"),
+        }
+    d_gen_train = pairwise_distances(x_generated, x_train, metric="euclidean").min(axis=1)
+    d_test_train = pairwise_distances(x_test, x_train, metric="euclidean").min(axis=1)
+    ref_p05 = float(np.quantile(d_test_train, 0.05))
+    gen_med = float(np.median(d_gen_train))
+    test_med = float(np.median(d_test_train))
+    return {
+        "dcr_gen_median": gen_med,
+        "dcr_gen_p05": float(np.quantile(d_gen_train, 0.05)),
+        "dcr_test_median": test_med,
+        "dcr_test_p05": ref_p05,
+        "nn_distance_ratio": float(gen_med / max(test_med, 1e-12)),
+        "near_duplicate_rate_pct": float(np.mean(d_gen_train < ref_p05) * 100.0),
+    }
+
+
+def evaluate_physical_realism_comprehensive(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_test: np.ndarray,
+    y_test: np.ndarray,
+    x_gen: np.ndarray,
+    y_gen: np.ndarray,
+    source_gen: np.ndarray | None,
+    class_names: list[str],
+    voltage_max: float | None = None,
+    current_max: float | None = None,
+) -> dict[str, object]:
+    """Full physical-realism audit across all classes and all generators."""
+    from .screening import feature_wasserstein, rbf_mmd
+
+    per_class: list[dict[str, object]] = []
+    for class_id, name in enumerate(class_names):
+        r_tr = x_train[y_train == class_id]
+        r_te = x_test[y_test == class_id]
+        g_c = x_gen[y_gen == class_id]
+        if len(r_tr) == 0 or len(g_c) == 0:
+            continue
+        real_char = curve_shape_characteristics(r_tr, voltage_max, current_max)
+        gen_char = curve_shape_characteristics(g_c, voltage_max, current_max)
+        cov_den = coverage_and_density(r_tr, g_c)
+        mem = memorization_test(r_tr, r_te if len(r_te) else r_tr, g_c)
+        real_res = single_diode_physics_residual(r_tr)
+        gen_res = single_diode_physics_residual(g_c)
+        per_class.append(
+            {
+                "class": name,
+                "n_real": int(len(r_tr)),
+                "n_gen": int(len(g_c)),
+                "mmd": rbf_mmd(r_tr, g_c),
+                "wd": feature_wasserstein(r_tr, g_c),
+                "energy_distance": energy_distance(r_tr, g_c),
+                "ks_stat": mean_ks_statistic(r_tr, g_c),
+                "coverage": cov_den["coverage"],
+                "density": cov_den["density"],
+                "real_physics_rmse": float(np.mean(real_res)),
+                "gen_physics_rmse": float(np.mean(gen_res)),
+                "real_mono_viol_pct": real_char["mono_violation_rate_pct"],
+                "gen_mono_viol_pct": gen_char["mono_violation_rate_pct"],
+                "real_inflections": real_char["inflection_count_mean"],
+                "gen_inflections": gen_char["inflection_count_mean"],
+                "voc_rel_err_pct": abs(gen_char["voc_mean"] - real_char["voc_mean"])
+                / max(abs(real_char["voc_mean"]), 1e-9)
+                * 100.0,
+                "isc_rel_err_pct": abs(gen_char["isc_mean"] - real_char["isc_mean"])
+                / max(abs(real_char["isc_mean"]), 1e-9)
+                * 100.0,
+                "pmax_rel_err_pct": abs(gen_char["pmax_mean"] - real_char["pmax_mean"])
+                / max(abs(real_char["pmax_mean"]), 1e-9)
+                * 100.0,
+                "ff_rel_err_pct": abs(gen_char["ff_mean"] - real_char["ff_mean"])
+                / max(abs(real_char["ff_mean"]), 1e-9)
+                * 100.0,
+                **mem,
+            }
+        )
+
+    per_generator: list[dict[str, object]] = []
+    if source_gen is not None and len(source_gen) == len(y_gen):
+        for gen_name in sorted(set(map(str, source_gen))):
+            g_mask = np.asarray(source_gen).astype(str) == gen_name
+            gx, gy = x_gen[g_mask], y_gen[g_mask]
+            if len(gy) == 0:
+                continue
+            mmds, wds, eds = [], [], []
+            for cid in range(len(class_names)):
+                rm = y_train == cid
+                gm = gy == cid
+                if np.any(rm) and np.any(gm):
+                    mmds.append(rbf_mmd(x_train[rm], gx[gm]))
+                    wds.append(feature_wasserstein(x_train[rm], gx[gm]))
+                    eds.append(energy_distance(x_train[rm], gx[gm]))
+            gen_res = single_diode_physics_residual(gx)
+            mem = memorization_test(x_train, x_test, gx)
+            char = curve_shape_characteristics(gx, voltage_max, current_max)
+            per_generator.append(
+                {
+                    "generator": gen_name,
+                    "n_accepted": int(len(gy)),
+                    "mmd_mean": float(np.mean(mmds)) if mmds else float("nan"),
+                    "wd_mean": float(np.mean(wds)) if wds else float("nan"),
+                    "energy_distance_mean": float(np.mean(eds)) if eds else float("nan"),
+                    "physics_rmse_mean": float(np.mean(gen_res)),
+                    "mono_viol_pct": char.get("mono_violation_rate_pct", float("nan")),
+                    **mem,
+                }
+            )
+
+    overall_mem = memorization_test(x_train, x_test, x_gen)
+    return {
+        "per_class": per_class,
+        "per_generator": per_generator,
+        "overall_memorization": overall_mem,
+    }
+
+
+def extract_failure_examples(
+    rejected_g1_x: np.ndarray | None,
+    rejected_g1_y: np.ndarray | None,
+    rejected_g1_src: np.ndarray | None,
+    rejected_g2_x: np.ndarray | None,
+    rejected_g2_y: np.ndarray | None,
+    rejected_g2_src: np.ndarray | None,
+    accepted_x: np.ndarray | None,
+    accepted_y: np.ndarray | None,
+    accepted_src: np.ndarray | None,
+    class_names: list[str],
+    top_k: int = 5,
+) -> dict[str, list[dict[str, object]]]:
+    """Identify worst-case physical failure curves among rejected and accepted samples."""
+    out: dict[str, list[dict[str, object]]] = {}
+    buckets = [
+        ("rejected_gate1", rejected_g1_x, rejected_g1_y, rejected_g1_src),
+        ("rejected_gate2", rejected_g2_x, rejected_g2_y, rejected_g2_src),
+        ("worst_accepted", accepted_x, accepted_y, accepted_src),
+    ]
+    for label, bx, by, bsrc in buckets:
+        if bx is None or by is None or len(by) == 0:
+            out[label] = []
+            continue
+        res = single_diode_physics_residual(bx)
+        mono = np.mean(np.diff(bx, axis=1) > 0.005, axis=1) * 100.0
+        order = np.argsort(-(res + 0.01 * mono))[:top_k]
+        entries = []
+        for idx in order:
+            entries.append(
+                {
+                    "index": int(idx),
+                    "class": class_names[int(by[idx])],
+                    "generator": str(bsrc[idx]) if bsrc is not None and len(bsrc) > idx else "unknown",
+                    "physics_rmse": float(res[idx]),
+                    "mono_viol_pct": float(mono[idx]),
+                }
+            )
+        out[label] = entries
+    return out

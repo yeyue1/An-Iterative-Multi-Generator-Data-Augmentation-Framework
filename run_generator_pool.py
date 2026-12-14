@@ -52,8 +52,8 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         default="fixed",
         choices=["fixed", "natural"],
-        help="fixed: identical accepted-sample budget for every pool (Table 13); "
-        "natural: budget scales with the pool (Table 12).",
+        help="fixed: identical accepted-sample budget for every pool (Table 12); "
+        "natural: budget scales with the pool (Supplementary Table S4).",
     )
     parser.add_argument(
         "--budget",

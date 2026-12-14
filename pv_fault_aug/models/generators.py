@@ -64,7 +64,7 @@ class ConditionalVAE(nn.Module):
         super().__init__()
         self.n_classes = n_classes
         self.latent_dim = latent_dim
-        # Manuscript Table 4: hidden widths (256, 512, 256).
+        # Supplementary Material Table S1: hidden widths (256, 512, 256).
         self.encoder = MLP(feature_dim + n_classes, tuple(hidden_dims), latent_dim * 2)
         self.decoder = MLP(
             latent_dim + n_classes, tuple(reversed(hidden_dims)), feature_dim
